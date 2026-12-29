@@ -185,8 +185,9 @@ through the canvas. They are proportional right up until a whole-timeline crop m
 the crop's own shape, at which point reading the ratio off the canvas maps the rectangle
 through its own effect.
 
-Only the mouse can reshape a box: `Shift+↑/↓` scales both edges together, and a corner handle
-is what changes one alone. That is why `draw-rect` and `drag-rect-corner` exist in the harness,
+Only the mouse can reshape a box: `Shift+↑/↓` scales both edges together, a corner handle
+moves two edges, and a side handle — on a free box only — moves one. That is why `draw-rect`,
+`drag-rect-corner` and `drag-rect-side` exist in the harness,
 and why `RectEditor`'s gestures live in `PointerDown`/`PointerMove`/`PointerUp` rather than in
 its mouse handlers.
 
@@ -487,7 +488,9 @@ back — so the memo is thrown away and the next launch re-probes.
 `F` writes the frame under the playhead out as a PNG, through `Png.Save`, which the tests and
 `dump-preview` already used.
 
-**It renders again at the delivered size rather than saving what is on screen.** The pump
+**It renders again at the delivered size rather than saving what is on screen**, through
+`PreviewEngine.ForStill`. The delivered size is that engine's *render* size; its output format
+stays the project's, because crops are measured against it. The pump
 composites at the size the preview is *displayed* at, which is the delivered size over an integer
 divisor of up to four — so saving the buffer on screen would hand back a quarter-resolution still
 of a 4K recording and say nothing about it. A throwaway `PreviewEngine` on a background thread is
@@ -634,6 +637,8 @@ draw-rect <x0> <y0> <x1> <y1> [shift]
 drag-rect-corner <x0> <y0> <x1> <y1> [shift]
                                     grab the corner nearest the first point and drag it to
                                     the second, which reshapes one edge and leaves the other
+drag-rect-side <x0> <y0> <x1> <y1>  grab the side handle nearest the first point and drag it
+                                    to the second, which moves that one edge. Free boxes only.
 goto <frame> | play | stop | tick [n] | sleep <ms> | reset | close | settle [ms]
 shot <name> [element]       PNG of the window, or of any x:Name'd element
 dump-preview <name>.png     the composited video frame alone, no interface

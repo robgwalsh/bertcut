@@ -740,7 +740,6 @@ public partial class MainWindow : Window
 
         var project = _model.Project;
         var (width, height) = project.DeliveredSize;
-        var output = project.Output with { Width = width, Height = height };
 
         StatusLabel.Text = "Saving the frame...";
 
@@ -748,8 +747,8 @@ public partial class MainWindow : Window
         {
             await Task.Run(() =>
             {
-                using var engine = new PreviewEngine(
-                    output, _model.IndexOf, id => project.RequireSource(id).Path);
+                using var engine = PreviewEngine.ForStill(
+                    project, _model.IndexOf, id => project.RequireSource(id).Path);
 
                 if (!engine.Render(new TimelineResolver(project), frame))
                     throw new InvalidOperationException("that frame could not be decoded.");

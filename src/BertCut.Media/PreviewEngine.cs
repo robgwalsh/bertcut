@@ -62,6 +62,27 @@ public sealed class PreviewEngine : IDisposable
         Canvas = new DecodedFrame(RenderWidth, RenderHeight);
     }
 
+    /// <summary>
+    /// An engine that composites one project's frames at the size they are delivered at,
+    /// which is what saving a still wants.
+    /// </summary>
+    /// <remarks>
+    /// The delivered size is the <em>render</em> size and never the output format. Crop
+    /// rectangles are measured against the output, so handing the delivered size over as
+    /// the output maps a whole-timeline crop through its own effect: the picture comes out
+    /// shifted down and to the right, with the edge pixels smeared over what is left.
+    /// </remarks>
+    public static PreviewEngine ForStill(Project project, Func<int, SourceIndex> indexOf, Func<int, string> pathOf)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+
+        var engine = new PreviewEngine(project.Output, indexOf, pathOf);
+        var (width, height) = project.DeliveredSize;
+        engine.SetRenderSize(width, height);
+
+        return engine;
+    }
+
     /// <summary>The composited output frame.</summary>
     public DecodedFrame Canvas { get; private set; }
 

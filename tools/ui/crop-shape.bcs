@@ -46,6 +46,26 @@ assert-crop 400x320+20+20
 key Escape
 assert-mode Normal
 
+# ---- a side handle moves one edge and nothing else -----------------------------------
+
+key C
+draw-rect 20 20 420 260
+drag-rect-side 420 140 620 180
+assert-crop 600x240+20+20
+drag-rect-side 320 260 320 340
+assert-crop 600x320+20+20
+drag-rect-side 20 180 120 180
+assert-crop 500x320+120+20
+drag-rect-side 370 20 370 100
+assert-crop 500x240+120+100
+shot 07-side-stretched
+
+# Dragged past the frame it stops there, leaving the opposite side where it was.
+drag-rect-side 620 220 900 220
+assert-crop 520x240+120+100
+key Escape
+assert-mode Normal
+
 # ---- Shift holds the box to the video's own shape -----------------------------------
 
 # The clip is 640x360, so a box drawn under Shift comes back 16:9 exactly. It covers what

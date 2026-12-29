@@ -1238,7 +1238,7 @@ public sealed class EditorViewModel : INotifyPropertyChanged, IDisposable
         PendingRect = existing.Rect.W > 0 ? existing.Rect : initial;
 
         Status = (selection is null ? "Cropping the whole video · " : "")
-                 + "Drag the box or its corners · hold Shift to keep the video's shape · "
+                 + "Drag the box, its sides or corners · hold Shift to keep the video's shape · "
                  + "arrows move · Shift+↑/↓ resize · 1-5 snap · "
                  + "Enter crops to it · O overlays it · Esc cancels";
     }
@@ -1577,7 +1577,7 @@ public sealed class EditorViewModel : INotifyPropertyChanged, IDisposable
             fraction: 0.6, Anchor.Centre);
 
         Status = $"Cropping what the clip shows, out of {source.Width}x{source.Height} · "
-                 + "drag the box or its corners · hold Shift to keep the picture's shape · "
+                 + "drag the box, its sides or corners · hold Shift to keep the picture's shape · "
                  + "Enter takes it · Esc goes back to placing";
     }
 
@@ -1635,6 +1635,9 @@ public sealed class EditorViewModel : INotifyPropertyChanged, IDisposable
         Status = "Cancelled";
         RenderCurrentFrame();
     }
+
+    /// <summary>Whether the pending box's shape is the user's, rather than locked to a picture.</summary>
+    public bool CanReshape => Mode is EditorMode.Crop or EditorMode.OverlayCrop;
 
     /// <summary>Positions the pending rectangle from a mouse drag, in canvas pixels.</summary>
     public void SetPendingRect(RectI rect)

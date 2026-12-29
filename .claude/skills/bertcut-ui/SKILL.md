@@ -92,6 +92,9 @@ drag-rect-corner <x0> <y0> <x1> <y1> [shift]
                             reshapes one edge and leaves the other; a locked box answers by
                             keeping its ratio, a crop by doing as it is told — unless `shift`
                             is held, which lends it the video's.
+drag-rect-side <x0> <y0> <x1> <y1>
+                            grab the side handle nearest <x0>,<y0> and drag it to <x1>,<y1>,
+                            moving that one edge. Crops only; a locked box has no sides.
 goto <frame> | play | stop | tick [n] | sleep <ms> | reset | close | settle [ms]
 shot <name> [element]       PNG of the window, or of any x:Name'd element
 dump-preview <name>.png     the composited video frame alone, no interface around it

@@ -263,6 +263,11 @@ public static class ExportPlanner
             var index = indexOf(segment.SourceId);
             var (start, end) = SourceSeconds(segment, index);
 
+            // A crop is measured against the output frame and ffmpeg's crop filter runs on
+            // the source's own, which differ for anything appended at another size.
+            if (segment.Crop is { } crop)
+                segment = segment with { Crop = ToSourcePixels(crop, project.Output, source) };
+
             string? overlayPath = null;
             double overlayStart = 0;
             if (segment.Overlay is { } overlay)
@@ -431,6 +436,22 @@ public static class ExportPlanner
     /// computed from a nominal rate — which is what keeps it correct under variable frame
     /// rate.
     /// </summary>
+    /// <summary>Maps an output-space rectangle onto a source's own grid, on even pixels.</summary>
+    private static RectI ToSourcePixels(RectI rect, OutputFormat output, SourceMedia source)
+    {
+        if (source.Width == output.Width && source.Height == output.Height) return rect;
+
+        var scaleX = (double)source.Width / output.Width;
+        var scaleY = (double)source.Height / output.Height;
+
+        var w = Math.Max(2, Math.Min((int)Math.Round(rect.W * scaleX), source.Width) & ~1);
+        var h = Math.Max(2, Math.Min((int)Math.Round(rect.H * scaleY), source.Height) & ~1);
+        var x = Math.Clamp((int)Math.Round(rect.X * scaleX) & ~1, 0, Math.Max(0, source.Width - w));
+        var y = Math.Clamp((int)Math.Round(rect.Y * scaleY) & ~1, 0, Math.Max(0, source.Height - h));
+
+        return new RectI(x, y, w, h);
+    }
+
     private static (double Start, double End) SourceSeconds(FlatSegment segment, SourceIndex index)
     {
         var start = index.SecondsOf(segment.SourceStartFrame);

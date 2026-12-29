@@ -226,6 +226,14 @@ public static class RectPlacement
     /// </remarks>
     public static RectI FromCorner(int anchorX, int anchorY, int x, int y, int aspectW, int aspectH, int frameWidth, int frameHeight)
     {
+        // A free box stops at the frame. Sizing from a pointer beyond it and clamping
+        // afterwards would push the anchored edge along to make room.
+        if (IsFree(aspectW, aspectH))
+        {
+            x = Math.Clamp(x, 0, frameWidth);
+            y = Math.Clamp(y, 0, frameHeight);
+        }
+
         var width = Math.Abs(x - anchorX);
         var height = Math.Abs(y - anchorY);
 

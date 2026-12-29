@@ -137,6 +137,7 @@ internal sealed class ScriptRunner(UiSession session, HarnessOptions options, Te
             case "assert-overlay-end": AssertOverlayEnd(rest); break;
             case "draw-rect": DrawRect(rest); break;
             case "drag-rect-corner": DragRectCorner(rest); break;
+            case "drag-rect-side": DragRectSide(rest); break;
 
             case "assert-overlay-src": AssertOverlaySrc(rest); break;
             case "assert-crop": AssertCrop(rest); break;
@@ -1064,6 +1065,21 @@ internal sealed class ScriptRunner(UiSession session, HarnessOptions options, Te
         {
             var placement = session.Window.Placement;
             placement.PointerDown(placement.NearestCornerPoint(x0, y0));
+            Sweep(placement, x0, y0, x1, y1, shift);
+        });
+
+        session.Settle();
+    }
+
+    /// <summary>Grabs the side handle nearest one point of the canvas and drags it to another.</summary>
+    private void DragRectSide(string rest)
+    {
+        var (x0, y0, x1, y1, shift) = DragArguments(rest, "drag-rect-side");
+
+        session.Dispatcher.Invoke(() =>
+        {
+            var placement = session.Window.Placement;
+            placement.PointerDown(placement.NearestSidePoint(x0, y0));
             Sweep(placement, x0, y0, x1, y1, shift);
         });
 

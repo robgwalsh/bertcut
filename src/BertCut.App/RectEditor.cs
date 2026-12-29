@@ -55,8 +55,22 @@ public sealed class RectEditor : FrameworkElement
         /// <summary>Resizing from a corner handle, with the opposite corner pinned.</summary>
         Resize,
 
+        /// <summary>Dragging one side of a free box, with the other three left where they are.</summary>
+        Stretch,
+
         /// <summary>Drawing a replacement rectangle, once the pointer has actually moved.</summary>
         DrawNew,
+    }
+
+    /// <summary>How close to a side the pointer must be to take hold of it, in screen pixels.</summary>
+    private const double SideReach = 7;
+
+    private enum Side
+    {
+        Left,
+        Top,
+        Right,
+        Bottom,
     }
 
     private EditorViewModel? _model;
@@ -64,6 +78,7 @@ public sealed class RectEditor : FrameworkElement
     private Point _dragOrigin;
     private RectI _dragStartRect;
     private (int X, int Y) _resizeAnchor;
+    private Side _side;
 
     public RectEditor()
     {
@@ -190,9 +205,43 @@ public sealed class RectEditor : FrameworkElement
             dc.DrawLine(GuidePen, new Point(rect.X, y), new Point(rect.Right, y));
         }
 
-        foreach (var corner in Corners(rect))
-            dc.DrawRectangle(HandleBrush, null,
-                new Rect(corner.X - (HandleSize / 2), corner.Y - (HandleSize / 2), HandleSize, HandleSize));
+        foreach (var corner in Corners(rect)) DrawHandle(dc, corner);
+
+        // Only a free box has sides to drag: a locked one cannot change one edge alone.
+        if (_model.CanReshape)
+            foreach (var side in Enum.GetValues<Side>())
+                DrawHandle(dc, Middle(rect, side));
+    }
+
+    private static void DrawHandle(DrawingContext dc, Point at) =>
+        dc.DrawRectangle(HandleBrush, null,
+            new Rect(at.X - (HandleSize / 2), at.Y - (HandleSize / 2), HandleSize, HandleSize));
+
+    private static Point Middle(Rect r, Side side) => side switch
+    {
+        Side.Left => new(r.X, r.Y + (r.Height / 2)),
+        Side.Top => new(r.X + (r.Width / 2), r.Y),
+        Side.Right => new(r.Right, r.Y + (r.Height / 2)),
+        _ => new(r.X + (r.Width / 2), r.Bottom),
+    };
+
+    /// <summary>Which side of a free box the pointer is over, or null. Corners are asked first.</summary>
+    private Side? SideAt(Rect rect, Point point)
+    {
+        if (_model?.CanReshape != true) return null;
+
+        // Never more than a quarter of the box, so a small one can still be grabbed and moved.
+        var reachX = Math.Min(SideReach, rect.Width / 4);
+        var reachY = Math.Min(SideReach, rect.Height / 4);
+        var alongX = point.X >= rect.X && point.X <= rect.Right;
+        var alongY = point.Y >= rect.Y && point.Y <= rect.Bottom;
+
+        if (alongY && Math.Abs(point.X - rect.X) <= reachX) return Side.Left;
+        if (alongY && Math.Abs(point.X - rect.Right) <= reachX) return Side.Right;
+        if (alongX && Math.Abs(point.Y - rect.Y) <= reachY) return Side.Top;
+        if (alongX && Math.Abs(point.Y - rect.Bottom) <= reachY) return Side.Bottom;
+
+        return null;
     }
 
     private static Point[] Corners(Rect r) =>
@@ -238,13 +287,18 @@ public sealed class RectEditor : FrameworkElement
         _dragOrigin = point;
         _dragStartRect = _model.PendingRect;
 
-        // A corner handle resizes; inside the box moves it; anywhere else draws a new one,
+        // A corner handle resizes; a side stretches; inside the box moves it; anywhere else draws a new one,
         // so a user who wants a completely different region does not have to drag the old
         // one there. Drawing waits for the pointer to move — see DragThreshold.
         if (CornerAt(rect, point) is { } corner)
         {
             _drag = DragKind.Resize;
             _resizeAnchor = OppositeCorner(_dragStartRect, corner);
+        }
+        else if (SideAt(rect, point) is { } side)
+        {
+            _drag = DragKind.Stretch;
+            _side = side;
         }
         else
         {
@@ -270,6 +324,23 @@ public sealed class RectEditor : FrameworkElement
             case DragKind.Resize:
                 var (x, y) = ToOutput(point);
                 _model.ResizePendingRect(_resizeAnchor.X, _resizeAnchor.Y, x, y, snapToVideo);
+                break;
+
+            case DragKind.Stretch:
+                // A corner resize whose other coordinate never moves. No snap: holding the
+                // video's ratio means moving two sides, which is what the corners are for.
+                var (sx, sy) = ToOutput(point);
+                var from = _dragStartRect;
+
+                var (anchorX, anchorY, toX, toY) = _side switch
+                {
+                    Side.Left => (from.Right, from.Y, sx, from.Bottom),
+                    Side.Right => (from.X, from.Y, sx, from.Bottom),
+                    Side.Top => (from.X, from.Bottom, from.Right, sy),
+                    _ => (from.X, from.Y, from.Right, sy),
+                };
+
+                _model.ResizePendingRect(anchorX, anchorY, toX, toY);
                 break;
 
             case DragKind.Move:
@@ -325,6 +396,17 @@ public sealed class RectEditor : FrameworkElement
             Math.Abs(y - rect.Y) <= Math.Abs(y - rect.Bottom) ? rect.Y : rect.Bottom);
     }
 
+    /// <summary>The middle of the side nearest a point of the canvas, for a scripted stretch.</summary>
+    internal Point NearestSidePoint(int x, int y)
+    {
+        var rect = ToScreen(_model?.PendingRect ?? default);
+        var target = PointFor(x, y);
+
+        return Enum.GetValues<Side>()
+            .Select(side => Middle(rect, side))
+            .MinBy(middle => (middle - target).LengthSquared);
+    }
+
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         if (_model is null || !_model.IsPlacing) return;
@@ -367,7 +449,12 @@ public sealed class RectEditor : FrameworkElement
         {
             0 or 3 => Cursors.SizeNWSE,
             1 or 2 => Cursors.SizeNESW,
-            _ => rect.Contains(point) ? Cursors.SizeAll : Cursors.Cross,
+            _ => SideAt(rect, point) switch
+            {
+                Side.Left or Side.Right => Cursors.SizeWE,
+                Side.Top or Side.Bottom => Cursors.SizeNS,
+                _ => rect.Contains(point) ? Cursors.SizeAll : Cursors.Cross,
+            },
         };
     }
 

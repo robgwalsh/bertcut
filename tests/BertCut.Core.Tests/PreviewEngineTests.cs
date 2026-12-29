@@ -356,8 +356,8 @@ public class PreviewEngineTests : IDisposable
     /// This is the whole of the save-a-frame feature. The pump composites at the size the preview
     /// is <i>displayed</i> at — the delivered size over an integer divisor up to four — so saving
     /// the buffer that is on screen would hand back a quarter-resolution still of a 4K recording
-    /// and say nothing about it. <c>MainWindow.SaveFrameAsync</c> renders again through a
-    /// throwaway engine at <c>DeliveredSize</c> for exactly this reason, which is the path here.
+    /// and say nothing about it. <c>MainWindow.SaveFrameAsync</c> renders again through
+    /// <see cref="PreviewEngine.ForStill"/> for exactly this reason, which is the path here.
     /// </remarks>
     [SkippableFact]
     public async Task A_saved_frame_is_written_at_the_delivered_size()
@@ -375,14 +375,23 @@ public class PreviewEngineTests : IDisposable
         var (width, height) = project.DeliveredSize;
         Assert.Equal((200, 120), (width, height));
 
-        using var still = new PreviewEngine(
-            project.Output with { Width = width, Height = height },
+        using var still = PreviewEngine.ForStill(
+            project,
             id => indices[id],
             id => project.RequireSource(id).Path);
 
         Assert.True(still.Render(new TimelineResolver(project), 10));
         Assert.Equal(width, still.Canvas.Width);
         Assert.Equal(height, still.Canvas.Height);
+
+        // The crop straddles the split at x=160: 140 source columns of red, then 60 of blue.
+        // Measuring it against the delivered size instead of the output pushes the whole
+        // window off to the right, and the red goes with it.
+        var (lr, _, lb) = PixelAt(still.Canvas, 100, 60);
+        Assert.True(lr > 150 && lb < 90, $"x=100 should be red, was ({lr},_,{lb})");
+
+        var (rr, _, rb) = PixelAt(still.Canvas, 180, 60);
+        Assert.True(rb > 150 && rr < 90, $"x=180 should be blue, was ({rr},_,{rb})");
 
         var path = Path.Combine(_dir, "still.png");
         Png.Save(still.Canvas, path);
