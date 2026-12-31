@@ -1,0 +1,20 @@
+[package]
+name = "bc-ffmpeg-sys"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "FFmpeg's libraries, loaded at run time from a directory the caller names."
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+libloading = "0.9"
+
+[[test]]
+name = "all"
+path = "tests/all.rs"
+
+[lints]
+workspace = true

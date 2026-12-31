@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Draws the BertCut application icon and writes src/BertCut.App/Assets/app.ico.
+    Draws the BertCut application icon and writes src/crates/bertcut/app.ico.
 
 .DESCRIPTION
     The icon is the timeline strip reduced to the three marks the app draws it with: two
     clips, the red playhead between them, and the green overlay band along the bottom of one.
-    Same palette as TimelineControl, so the icon and the thing it stands for cannot drift.
+    Same palette as the strip (bc-ui's theme), so the icon and the thing it stands for cannot drift.
 
     It is authored here rather than checked in as one bitmap because the mark is not one
     drawing scaled down. A playhead two pixels wide at 256 is invisible at 16, so strokes are
@@ -19,7 +19,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $Out = (Join-Path $PSScriptRoot '..\src\BertCut.App\Assets\app.ico'),
+    [string] $Out = (Join-Path $PSScriptRoot '..\src\crates\bertcut\app.ico'),
 
     # Written alongside for anywhere a PNG is wanted -- a README, a store listing.
     [string] $PngOut = ''
@@ -30,7 +30,7 @@ $ErrorActionPreference = 'Stop'
 
 Add-Type -AssemblyName PresentationCore, PresentationFramework, WindowsBase
 
-# The window's own colours. See BertCut.App/TimelineControl.cs.
+# The window's own colours. See src/crates/bc-ui/src/theme.rs.
 $TileTop     = '#FF2B3543'
 $TileBottom  = '#FF141A21'
 $TileEdge    = '#FF445266'

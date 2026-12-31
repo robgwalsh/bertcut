@@ -1,0 +1,19 @@
+[package]
+name = "bc-test-support"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Fixtures shared by BertCut's tests and its harness: an editor with no window."
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+bc-app.workspace = true
+bc-core.workspace = true
+bc-media.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

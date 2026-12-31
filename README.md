@@ -36,35 +36,37 @@ The main release and unstable build overwrite each other. The title bar says whi
 ## Layout
 
 ```
-src/BertCut.Core     timeline model, edits, export planner, audio correlation
-src/BertCut.Media    ffmpeg decode, probing, preview compositing, audio playback,
-                     export process driving
-src/BertCut.App      WPF shell, timeline, settings screen
-tests/               348 tests; the ffmpeg-dependent ones skip if it isn't installed
+src/crates/bc-core         timeline model, edits, export planner, audio correlation
+src/crates/bc-ffmpeg-sys   bindings for the FFmpeg libraries, loaded at run time
+src/crates/bc-media        ffmpeg decode, probing, preview compositing, audio playback,
+                           export process driving
+src/crates/bc-app          the editor as a state machine, with no window
+src/crates/bc-ui           the window: Win32, Direct2D and DirectWrite, drawn by hand
+src/crates/bertcut         BertCut.exe
+src/crates/bc-harness      drives the interface with no window, for tests
 ```
 
-`Core` deliberately depends on nothing but the BCL, so ripple-delete arithmetic, the
-timeline↔source mapping, and every ffmpeg argument are testable headlessly.
+It is written in Rust. `bc-core` depends on nothing but the standard library and serde, so
+ripple-delete arithmetic, the timeline↔source mapping, and every ffmpeg argument are testable
+with nothing else running. `bc-app` holds the whole editor without a window, so what a key does
+is testable the same way.
 
 ## Building and running from source
 
-Windows and the .NET 10 SDK. `tools/ffmpeg/` is not in the repository — it is ~200 MB and
-`tools/fetch-ffmpeg.ps1` reproduces it.
+Windows, [rustup](https://rustup.rs) and the Visual Studio C++ build tools. `tools/ffmpeg/` is not
+in the repository — it is ~200 MB and `tools/fetch-ffmpeg.ps1` reproduces it.
 
 ```powershell
 .\tools\fetch-ffmpeg.ps1          # one-time, ~200 MB
-dotnet build .\BertCut.slnx
-dotnet test  .\BertCut.slnx       # the ffmpeg-dependent tests skip if fetch-ffmpeg.ps1 has not been run
-dotnet run --project src\BertCut.App
+cargo build --workspace
+cargo test  --workspace           # the ffmpeg-dependent tests skip if fetch-ffmpeg.ps1 has not been run
+cargo run -p bertcut
 ```
-
-Build the solution rather than a csproj: the solution pins `x64`, which the 64-bit-only FFmpeg
-libraries require.
 
 You can also pass a file directly, or associate `.mp4` with the installed `BertCut.exe`:
 
 ```powershell
-dotnet run --project src\BertCut.App -- "C:\recordings\demo.mp4"
+cargo run -p bertcut -- "C:\recordings\demo.mp4"
 ```
 
 See [docs/build-and-release.md](docs/build-and-release.md) for packaging, the tag-driven release
@@ -72,18 +74,19 @@ workflow, and how updates reach installed copies.
 
 ## Testing the interface
 
-`dotnet test` covers everything below the window. The window itself is driven by a harness
-that hosts the real `MainWindow` in-process, parked offscreen and refused activation, so a
-run cannot appear over what you are doing or take the keyboard from you:
+`cargo test` covers everything below the window. The interface itself is driven by a harness
+that runs the same editor and the same drawing code as the app but creates no window at all, so
+a run cannot appear over what you are doing or take the keyboard from you:
 
 ```powershell
-dotnet build .\BertCut.slnx
-.\tools\BertCut.Harness\bin\x64\Debug\net10.0-windows\BertCut.Harness.exe --script .\tools\ui\smoke.bcs
+cargo build -p bc-harness
+.\target\debug\bertcut-harness.exe --script .\tools\ui\smoke.bcs
+.\tools\run-ui-scripts.ps1        # or all of them
 ```
 
 It opens a synthesised clip, marks a range, ripples it away, and writes a PNG at each step —
 each one printed as `SHOT <path>`. Scripts are a line per command (`open`, `key I`, `goto 90`,
-`shot`, `state`, `assert-status …`); `--help` lists them. Keystrokes are resolved through the
+`shot`, `state`, `assert-status …`); `--help` lists the options. Keystrokes are resolved through the
 real key map and dispatched through the same entry point the toolbar uses, so no operating
 system input is synthesised and nothing competes with the desktop. `tools/ui/sync.bcs` does
 the same for the two-angle overlay sync, and `zoom.bcs`, `keyframes.bcs`, `loop.bcs` and

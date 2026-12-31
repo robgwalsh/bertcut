@@ -12,7 +12,7 @@
     From a checkout, its own build:
 
         pwsh .\install.ps1 -Local            # publish\ into the installed copy
-        pwsh .\install.ps1 -Local -Build     # fetch FFmpeg and publish first, as scripts\pack.ps1 does
+        pwsh .\install.ps1 -Local -Build     # fetch FFmpeg and build first, through scripts\publish.ps1
         pwsh .\install.ps1 -Local -Watch     # and again whenever a publish changes it
 
     Every source lands in the same place, Velopack's per-user install in %LOCALAPPDATA%\BertCut (no
@@ -32,7 +32,7 @@
 .PARAMETER Local
     Install this checkout's publish\ instead of a download.
 .PARAMETER Build
-    With -Local: fetch FFmpeg and publish first.
+    With -Local: fetch FFmpeg, build and stage publish\ first.
 .PARAMETER Watch
     With -Local: keep running and install again each time a publish changes publish\.
 .PARAMETER Repack
@@ -69,7 +69,7 @@ param(
         if ($m.Success) { $m.Groups[1].Value } else { $null }
     }
 
-    # Closes the installed copy, not one running from a bin\ folder. Politely first, so an open
+    # Closes the installed copy, not one running from target\. Politely first, so an open
     # session is saved as on any close.
     function Stop-InstalledApp {
         $prefix = $current.TrimEnd('\') + '\'
@@ -128,29 +128,26 @@ param(
     # The publish pack.ps1 and CI make, minus the tests. The version is fixed per checkout rather
     # than per build, so an unchanged project stays incremental, and it is what the title bar shows.
     function Invoke-Publish {
-        & (Join-Path $root 'tools\fetch-ffmpeg.ps1')
-        if ($LASTEXITCODE -ne 0) { throw 'fetch-ffmpeg.ps1 failed' }
-        dotnet publish (Join-Path $root 'src\BertCut.App\BertCut.App.csproj') -c Release `
-            -r win-x64 --self-contained true -p:Platform=x64 "-p:Version=$(Get-NextPatch)-local" -o $publish
-        if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+        & (Join-Path $root 'scripts\publish.ps1') -Version "$(Get-NextPatch)-local" -Out $publish
+        if ($LASTEXITCODE -ne 0) { throw "scripts\publish.ps1 failed with exit code $LASTEXITCODE" }
     }
 
     # The failure scripts\pack.ps1 exists to catch: an install that cannot decode a frame.
     function Assert-Publish {
-        if (-not (Test-Path (Join-Path $publish 'BertCut.exe'))) { throw "$publish has no BertCut.exe: publish first (-Build)" }
-        if (-not (Test-Path (Join-Path $publish 'ffmpeg\ffmpeg.exe'))) { throw "$publish\ffmpeg\ffmpeg.exe is missing - the install would have no decoder. Run tools\fetch-ffmpeg.ps1 and publish again (-Build)." }
+        if (-not (Test-Path (Join-Path $publish 'BertCut.exe'))) { throw "$publish has no BertCut.exe: build first (-Build)" }
+        if (-not (Test-Path (Join-Path $publish 'ffmpeg\ffmpeg.exe'))) { throw "$publish\ffmpeg\ffmpeg.exe is missing - the install would have no decoder. Run it again with -Build." }
     }
 
     # Once per machine (or with -Repack): a real Velopack package, so the install has its stub,
     # shortcuts and Apps & features entry exactly as a release's would be.
     function Install-LocalPackage {
         if (-not (Get-Command vpk -ErrorAction SilentlyContinue)) {
-            throw 'The first local install packs with vpk: dotnet tool install -g vpk'
+            throw 'The first local install packs with vpk: dotnet tool install -g vpk --version 1.2.161'
         }
         $version = "$(Get-NextPatch)-local.$(Get-Date -Format yyyyMMddHHmmss)"
         $out = Join-Path $root 'Releases\local-install'
         if (Test-Path $out) { Remove-Item $out -Recurse -Force }
-        $icon = Join-Path $root 'src\BertCut.App\Assets\app.ico'
+        $icon = Join-Path $root 'src\crates\bertcut\app.ico'
         $iconArgs = if (Test-Path $icon) { @('--icon', $icon) } else { @() }
         Write-Host "Packing $version (first local install; later ones copy only what changed)..."
         vpk pack --packId BertCut --packVersion $version --packDir $publish --mainExe BertCut.exe `
@@ -200,7 +197,7 @@ param(
         return
     }
 
-    if (-not $root -or -not (Test-Path (Join-Path $root 'BertCut.slnx'))) {
+    if (-not $root -or -not (Test-Path (Join-Path $root 'Cargo.toml'))) {
         throw '-Local installs a checkout''s build: run .\install.ps1 -Local from the repository.'
     }
     $publish = Join-Path $root 'publish'
@@ -210,7 +207,7 @@ param(
         return
     }
 
-    # Polls rather than using a FileSystemWatcher: a publish writes hundreds of files, and what
+    # Polls rather than using a FileSystemWatcher: a publish writes a dozen large files, and what
     # matters is the moment the set stops changing, which a poll sees directly.
     $stamp = {
         if (-not (Test-Path $publish)) { return '' }

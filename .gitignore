@@ -1,11 +1,6 @@
-bin/
-obj/
+/target/
 .vs/
 .idea/
-*.user
-*.suo
-TestResults/
-*.received.*
 
 # Installed by tools/fetch-ffmpeg.ps1 — ~200 MB, and reproducible from that script.
 tools/ffmpeg/

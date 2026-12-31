@@ -1,78 +1,104 @@
 # BertCut
 
-A WPF video editor: cut, crop, overlay. .NET 10, x64 only, Windows only.
+A video editor: cut, crop, overlay. Rust, a cargo workspace, `x86_64-pc-windows-msvc` only.
+The window is Win32 drawn with Direct2D and DirectWrite through the `windows` crate; there is no
+UI framework and no C or C++ of ours.
 
 ```
-src/BertCut.Core     timeline model, edits, export planner, key map, audio correlation
-                                                                      (net10.0, BCL only)
-src/BertCut.Media    ffmpeg decode, probing, preview compositing, PNG,
-                     audio decode and WASAPI playback                 (net10.0-windows)
-src/BertCut.App      WPF shell, timeline, settings screen
-tools/BertCut.Harness  drives the real UI offscreen — see below
-tests/BertCut.Core.Tests
+src/crates/bc-core         timeline model, edits, export planner, key map, audio correlation,
+                           session and state paths                      (std + serde only)
+src/crates/bc-ffmpeg-sys   checked-in bindings for the FFmpeg n8.1 DLLs, loaded by path
+src/crates/bc-media        ffmpeg decode, probing, preview compositing, PNG, the caches,
+                           audio decode and WASAPI playback
+src/crates/bc-app          `Editor`: the whole editor as a state machine with no window
+src/crates/bc-ui           `Shell` (the window's contents), `Strip`, `RectEditor`, settings,
+                           `Graphics` (Direct2D) and `AppWindow` (the Win32 window)
+src/crates/bertcut         `BertCut.exe`: `main`, single instance, pickers, updates
+src/crates/bc-harness      `bertcut-harness.exe`: drives the real UI with no window, see below
+src/crates/bc-test-support an `Editor` on a scratch state root, for tests
 ```
+
+It was ported from C#/WPF, and the reasoning below was mostly learned there. Where a remark
+says something "used to" happen, that was usually the C# app; the rule it produced still holds.
+
+How the layers meet:
+
+- **The document is an `Arc<Project>` and never changes.** "The same document" is
+  `Arc::ptr_eq`, which is what the pump invalidates on.
+- **`Editor` is single-threaded and owns no window.** Background work (probes, peaks, a sync,
+  an export) posts closures to its `TaskQueue`, and whoever owns the editor drains them with
+  `run_pending`: the window on a posted message, the harness and the tests by hand. After any
+  call, `Changes` says what moved.
+- **Widgets do not draw.** `Shell::paint` fills a `Scene`, and `Graphics` replays a scene into
+  the window or into a bitmap in memory. That second target is what a harness `shot` is.
+- **Everything that can be pressed is a named node** (`Timeline`, `PreviewPane`, `StatusLabel`,
+  `ExportButton`, `OverlaySourceCard`, ...), which is what `shot <name> <element>`,
+  `assert-visible` and `assert-hidden` look up.
+- **A frame of playback is one pass of the compositor.** `AppWindow::run` sleeps in
+  `GetMessage` while nothing moves, and while the transport runs it calls `DwmFlush` and ticks
+  once per composition.
 
 ## Audio
 
-Sound is decoded through `BertCut.Media.Decode.AudioDecoder` (the counterpart to
+Sound is decoded through `bc_media::decode::AudioDecoder` (the counterpart to
 `VideoDecoder`: addressed by seconds rather than frames, resampled to the project's rate and
-to stereo) and played by `Audio.AudioPlayer` through an `IAudioOutput` — WASAPI in the app,
+to stereo) and played by `bc_media::audio::AudioPlayer` through an `AudioOutput` — WASAPI in the app,
 `SilentAudioOutput` in the harness.
 
 Three things are worth knowing before touching any of it:
 
-- **The audio device is the master clock.** At 1x forward `EditorViewModel.Tick` takes the
-  playhead from `AudioPlayer.PositionFrames` rather than from its stopwatch, so the picture
+- **The audio device is the master clock.** At 1x forward `Editor::tick` takes the
+  playhead from `AudioPlayer::position_frames` rather than from its stopwatch, so the picture
   follows the sound. Sound cannot be nudged a frame to catch up without a click; a video frame
   can be dropped without anyone noticing. Reverse and 2x-8x are silent and fall back to the
   stopwatch.
 - **The export mixes the base track and nothing else**, and the preview plays the same thing.
-  `OverlayClip.Muted` is still written and still serialized, but nothing reads it: the case
+  `OverlayClip::muted` is still written and still serialized, but nothing reads it: the case
   overlays exist for is one event filmed twice, and summing two near-identical tracks combs.
-  `ExportPlannerTests.An_overlay_contributes_no_audio_of_its_own` pins that.
+  `export_planner_tests::an_overlay_contributes_no_audio_of_its_own` pins that.
 - **Audio sync must exclude the identity match.** An overlay's source is usually the base's
   source — one recording holding two angles — so correlating the base window against that file
   finds the second angle *and* finds the window matching itself at a perfect 1.0. Taking the
-  highest peak returns the useless one every time. See the class remarks on
-  `BertCut.Core.Audio.AudioSync`, and the pair of tests in `AudioSyncTests` that hold both
+  highest peak returns the useless one every time. See the module remarks on
+  `bc_core::audio::sync`, and the pair of tests in `audio_sync_tests` that hold both
   halves of it in place.
-- **Sync runs in two directions, and `BertCut.Media.Audio.OverlaySync` is the seam.** Which of
-  the two things moves depends on which is still free. `Solve` is for a *committed* clip: it is
+- **Sync runs in two directions, and `bc_media::audio::overlay_sync` is the seam.** Which of
+  the two things moves depends on which is still free. `solve` is for a *committed* clip: it is
   where the user put it, so the free variable is which of its source's frames it reads.
-  `SolveTimelinePosition` is for one being *placed*: its content is what the user just chose on
+  `solve_timeline_position` is for one being *placed*: its content is what the user just chose on
   the card, so what moves is the clip, along the timeline. Reference and candidate simply swap,
-  and both go through the same private `Correlate` — one copy, so the identity exclusion cannot
+  and both go through the same private `correlate` — one copy, so the identity exclusion cannot
   be fixed in one direction and forgotten in the other. Only the second can fail with
   `MatchNotOnTimeline`, which means the sound was found on footage that has been cut away.
 
 - **The coarse pass judges; the fine pass only confirms.** A sync correlates the cached 100 Hz
   envelopes over the whole of both recordings, then re-correlates decoded audio around the
-  answer at `FineRate`. Which of those two numbers the confidence gate reads is the whole
+  answer at `FINE_RATE`. Which of those two numbers the confidence gate reads is the whole
   feature. It used to read the fine one, taken at 1000 Hz — 48 samples at 48 kHz, about one
   cycle of a 1 kHz tone, at which point peak-to-peak has stopped being a level and become
   waveform detail. Two microphones standing in different places disagree about waveform detail
   however well they agree about the sound, which is the reason `AudioPeaks` correlates an
   envelope at all — thrown away by measuring one that finely. Measured on the two-camera
-  fixture in `OverlaySyncTests`, one correct alignment scores 0.87 at 100 Hz, 0.83 at 250 Hz,
+  fixture in `overlay_sync_tests`, one correct alignment scores 0.87 at 100 Hz, 0.83 at 250 Hz,
   0.62 at 500 Hz and 0.59 at 1000 Hz; swept across 24 reference positions the old arrangement
   refused 6 outright and scraped the 0.55 gate on the rest (0.556 to 0.680), while the coarse
   pass saw all 24 at about 0.86 with a decisive runner-up. Same footage, different marked
-  range, worked or failed near enough at random. So `MinimumConfidence` is read against the
-  coarse score, `MinimumFineConfidence` is looser and asks only "does this survive a closer
-  look", and `FineRate` is 250 Hz — 4 ms, an eighth of a frame, and still a measure of
+  range, worked or failed near enough at random. So `MINIMUM_CONFIDENCE` is read against the
+  coarse score, `MINIMUM_FINE_CONFIDENCE` is looser and asks only "does this survive a closer
+  look", and `FINE_RATE` is 250 Hz — 4 ms, an eighth of a frame, and still a measure of
   loudness. Resolution was never the scarce thing here; agreement was.
 - **Every offset the coarse pass proposed is looked at, and they all come back.**
-  `AudioSync.FindOffsets` returns a ranked field precisely so the best is not the only one
-  considered; `Correlate` used to check the first and discard the rest, so a true match ranked
+  `audio::sync::find_offsets` returns a ranked field precisely so the best is not the only one
+  considered; `correlate` used to check the first and discard the rest, so a true match ranked
   second failed the whole operation while sitting unexamined in the list. The fine pass also
   picks the most *varying* stretch of the reference rather than its first four seconds — a
   twenty-second match confirmed against whatever sits at its front is confirmed against room
   tone as often as not, and a flat window correlates with nothing at all.
-- **A refusal carries its best guess.** `SyncOutcome.Matches` is populated even on
+- **A refusal carries its best guess.** `SyncOutcome::matches` is populated even on
   `NoConfidentMatch`, the status line names where the best offer is and how strong, and
   `Shift+A` (`TakeNextAudioMatch`) applies it — pressing again walks down the field and wraps.
   A refusal the user cannot argue with is indistinguishable from a feature that does not work,
-  and the confidence is the only thing that says whether it was close. The view model caches
+  and the confidence is the only thing that says whether it was close. The editor caches
   that field against a `SyncQuestion` naming what was asked, because the question changes when
   the playhead moves onto another clip without the document changing at all.
 
@@ -82,8 +108,8 @@ and the coarse correlation pass.
 
 ## Where a frame comes from
 
-Nothing decodes on the UI thread. `BertCut.Media.PreviewPump` owns the `PreviewEngine`, runs
-it on a thread of its own, and reads ahead of the playhead; `EditorViewModel` posts a request
+Nothing decodes on the UI thread. `bc_media::PreviewPump` owns the `PreviewEngine`, runs
+it on a thread of its own, and reads ahead of the playhead; `Editor` posts a request
 and carries on. Four things follow, and each was got wrong first.
 
 - **Requests are latest-wins and the pump never blocks anybody.** A scrub costs one seek per
@@ -110,15 +136,15 @@ and carries on. Four things follow, and each was got wrong first.
   exactly as it was until the playhead moved off the frame and back. The pump invalidates on
   the project *reference* changing — the document is immutable, so the same reference is the
   same picture, and a whole run of playback holds one and invalidates nothing. The other half
-  is in `EditorViewModel.RenderCurrentFrame`: the buffer on screen is the last thing still
+  is in `Editor::render_current_frame`: the buffer on screen is the last thing still
   claiming to be this frame, and holding the playhead's own frame is exactly the condition
-  `LeaseNearest` reads as "nothing better is available". Nothing flickers in between, because
+  `lease_nearest` reads as "nothing better is available". Nothing flickers in between, because
   the shell copied the pixels out when it was handed them. **The invalidation happens inside
-  `Request`, on the calling thread**, and not only where the pump rebuilds its resolver — doing
-  it only there leaves a window one statement wide: `RenderCurrentFrame` asks for the nearest
-  frame the moment it returns from `Request`, the ring is still holding the previous document's
+  `request`, on the calling thread**, and not only where the pump rebuilds its resolver — doing
+  it only there leaves a window one statement wide: `render_current_frame` asks for the nearest
+  frame the moment it returns from `request`, the ring is still holding the previous document's
   picture at exactly the index being asked for, so it wins on distance and goes up. It is then
-  the right frame of the wrong document, `PreviewSettled` is satisfied by it, and a scripted
+  the right frame of the wrong document, `preview_settled` is satisfied by it, and a scripted
   capture takes it. Invisible during playback, where the document does not change; unmissable
   where the picture changes and the playhead does not, which is what cropping a clip's content
   does.
@@ -136,13 +162,13 @@ and carries on. Four things follow, and each was got wrong first.
   of anything. Frames the playhead has passed go first; then the ones ahead, furthest first.
 
 A buffer is **leased**, not copied: the producer will not write over a slot that is out on
-loan, and the shell holds one for exactly as long as it is on screen. `WaitForIdle` reports
+loan, and the shell holds one for exactly as long as it is on screen. `wait_for_idle` reports
 when *the frame asked for* is ready and deliberately not when the speculative ones behind it
 are, so a scripted run does not wait out a dozen frames nobody asked about.
 
 `PreviewEngine` itself is unchanged in kind — synchronous, single-threaded, driven directly by
-`PreviewEngineTests` with no window. Everything that touches it, including `SetOutput`,
-`Reset` and `Dispose`, is a command the pump thread drains: freeing a decoder from the UI
+`preview_engine_tests` with no window. Everything that touches it, including `SetOutput`,
+`Reset` and dropping it, is a command the pump thread drains: freeing a decoder from the UI
 thread mid-`sws_scale` is a use-after-free rather than a race with a wrong answer.
 
 ## The shape of a crop
@@ -151,7 +177,7 @@ A crop is **any shape the user draws**. Nothing holds it to the output's ratio, 
 rules are the frame it is drawn on, a minimum edge, and even dimensions — ffmpeg's crop
 filter fails outright on an odd one with yuv420p.
 
-A free ratio has to land somewhere, and it lands on `Project.DeliveredSize`:
+A free ratio has to land somewhere, and it lands on `Project::delivered_size`:
 
 - **A crop covering the whole timeline is delivered at its own size.** Reframing an entire
   recording to a tall strip writes a tall file. The alternative is stretching the strip back
@@ -173,14 +199,14 @@ That splits one coordinate space into two, and the split is load-bearing:
 - **An overlay's `Src` is in its source's own pixels.** It names a region of a recording,
   which no later edit moves, and it is what ffmpeg's crop filter wants with no mapping.
 
-`EditorViewModel.CanvasSize` is the space the box being placed is measured in, and both the
+`Editor::canvas_size` is the space the box being placed is measured in, and both the
 preview's composite size and `RectEditor`'s screen mapping come from it, so a box is always
 drawn in the space it is measured in. In crop mode it answers with the *output*, because
-`PreviewProject` takes the existing crop off the preview while a new one is being chosen — you
+`preview_project` takes the existing crop off the preview while a new one is being chosen — you
 cannot choose a region out of a frame that has already had one taken out of it, and a box drawn
 over the zoomed result of the first crop would land somewhere other than where it was drawn.
 
-`PreviewEngine.ZoomCropInto` maps the crop onto the source through the **output** size and not
+`zoom_crop_into` in `preview_engine.rs` maps the crop onto the source through the **output** size and not
 through the canvas. They are proportional right up until a whole-timeline crop makes the canvas
 the crop's own shape, at which point reading the ratio off the canvas maps the rectangle
 through its own effect.
@@ -188,7 +214,7 @@ through its own effect.
 Only the mouse can reshape a box: `Shift+↑/↓` scales both edges together, a corner handle
 moves two edges, and a side handle — on a free box only — moves one. That is why `draw-rect`,
 `drag-rect-corner` and `drag-rect-side` exist in the harness,
-and why `RectEditor`'s gestures live in `PointerDown`/`PointerMove`/`PointerUp` rather than in
+and why `RectEditor`'s gestures live in `pointer_down`/`pointer_move`/`pointer_up` rather than in
 its mouse handlers.
 
 **Holding Shift during a drag lends the free crop the video's own ratio** — the same lock an
@@ -202,7 +228,7 @@ the pointer went over is given up — a 240x340 drag on a 16:9 video comes back 
 ## The preview's own resolution
 
 The preview is composited at the size it is **displayed** at, not the project's output size.
-`MainWindow.ApplyPreviewSize` divides the delivered size by the smallest integer that still
+`Shell::apply_preview_size` divides the delivered size by the smallest integer that still
 meets the pane's physical pixels, capped at 4. A 3840x2160 project in this window renders at
 1280x720 — a ninth of the pixels — and a 1280x768 one on a 200%-scaled 4K display correctly
 stays at full size, because the pane really does have 2286x1019 pixels to fill.
@@ -215,7 +241,7 @@ nothing.
 Two things this is *not*. It is not a change to geometry — crop and overlay rectangles stay in
 output space and are mapped onto the canvas on the way in, which is why `RectEditor` needed no
 change. And it is not a loss of quality: it is sharper, because ffmpeg's scaler does the
-reduction instead of WPF resampling an oversized bitmap on every frame.
+reduction instead of Direct2D resampling an oversized bitmap on every frame.
 
 The size the preview is actually running at is in the harness `state` line as `previewSize`.
 Nothing else in a run would show it, and a divisor that quietly stopped being applied looks
@@ -241,12 +267,12 @@ sequential", which is what it was:
 - **Backwards is still a seek**, because there is no route to an earlier frame but the
   keyframe. Nothing here can fix that; it is fixed a level up, by the pump filling a whole
   window behind the playhead in one forward run.
-- **Standing on the frame already is not a decode.** The last picture is still in `_frame` —
+- **Standing on the frame already is not a decode.** The last picture is still in the decoder's `frame` —
   nothing unrefs it between calls — so delivering it into a *different* buffer is one scale.
   Without that, the comparison above would see a target it is not ahead of and seek to the
   preceding keyframe to redeliver a frame already in hand, which is how a pool of read-ahead
   buffers turns into a seek per frame.
-- The two `VideoDecoderTests` around `SeekCount` pin the first two. They count seeks rather
+- The two `video_decoder_tests` around `seek_count` pin the first two. They count seeks rather
   than timing them: the cost is real, but a stopwatch in a test fails on a busy machine.
 
 Frame-level threading is **on** (`FF_THREAD_FRAME | FF_THREAD_SLICE`, `thread_count = 0`). It
@@ -259,20 +285,20 @@ that hides it.
 
 ## The timeline strip
 
-Three lanes, and which one a press lands in decides what it means. `TimelineControl` owns
-that decision because it is a question about pixels; `EditorViewModel` owns what happens next
+Three lanes, and which one a press lands in decides what it means. `Strip` (`bc-ui`) owns
+that decision because it is a question about pixels; `Editor` owns what happens next
 because the answer is an edit.
 
 - **The ruler** (the top 16px) and **the waveform lane** are the only things that move the
   playhead. They are also where a press lets go of a selection. A press there stops the
-  transport for as long as it lasts and hands it back on the drop — `BeginScrub`/`EndScrub`,
-  in the view model because it is a question about the transport, remember the rate the press
+  transport for as long as it lasts and hands it back on the drop — `begin_scrub`/`end_scrub`,
+  in the editor because it is a question about the transport, remember the rate the press
   found. Stopping is a side effect of pointing at a frame rather than an instruction to stop,
   and a click resumes on the same rule as a drag: whether the pointer happened to travel is
   not a distinction the user makes.
 - **The track** selects a base segment and nothing else — clicking a clip does not seek, so
   picking one up never costs you your place. Dragging one past the middle of its neighbour
-  reorders the running order; that waits for the pointer to travel `DragThreshold`, so
+  reorders the running order; that waits for the pointer to travel `DRAG_THRESHOLD`, so
   selecting a segment survives a shaky hand. With a single segment there is nothing to
   reorder and the drag simply ends.
 - **The green band** along the bottom of the track is an overlay clip: body moves it, either
@@ -293,7 +319,7 @@ Two things are only right because they were got wrong first:
   press on the seam. Without this, the front of a clip could never be trimmed once something
   abutted it.
 
-Selections are indices, and `OnDocumentChanged` drops them on every edit — an index means
+Selections are indices, and `on_document_changed` drops them on every edit — an index means
 nothing against a document that has been renumbered. The two drags are the exception: they
 keep their own index in step with what they are rewriting, which is also why they are the
 only callers allowed to survive a change.
@@ -301,7 +327,7 @@ only callers allowed to survive a change.
 **The strip zooms, by three routes into the same three intents.** `=`, `-` and `\` were bound to
 `ZoomIn`/`ZoomOut`/`ZoomToFit` from the first commit and listed on the Controls page, and nothing
 anywhere handled them — unlike the razor tool and `Ctrl+S`, which are absent deliberately and say
-so. Without it `XOf` mapped the whole recording across the width, so on an hour of footage a pixel
+so. Without it `x_of` mapped the whole recording across the width, so on an hour of footage a pixel
 was three seconds and a cut could be placed by keyboard but not by pointer. The wheel over the
 strip and the three buttons left of the transport go to those same intents, so there is one
 implementation and the buttons print whatever the keys have since been rebound to.
@@ -309,7 +335,7 @@ implementation and the buttons print whatever the keys have since been rebound t
 - **Zooming holds an anchor frame at the same fraction of the strip.** The keys anchor on the
   playhead; the wheel anchors on the frame under the pointer, which is the whole reason a wheel
   gesture is worth having — getting closer to a cut is one motion instead of a zoom followed by
-  hunting for where it went. `ZoomBy(factor, anchor)` is the one path both take.
+  hunting for where it went. `zoom_by(factor, anchor)` is the one path both take.
 - **The visible window is a position of its own, and that is a deliberate reversal.** It began
   derived — centred on the playhead, recomputed in its setter, needing no scrollbar, no pan
   gesture and no state to keep in step. Two costs sank it. A scrollbar cannot exist over a derived
@@ -318,45 +344,45 @@ implementation and the buttons print whatever the keys have since been rebound t
   cache — keyed on the window, and rightly — sixty times a second at any zoom above 1, to scroll
   the picture by a pixel.
 - **So the window moves only when the playhead leaves it.** That is the whole of
-  `EditorViewModel.FollowPlayhead`, and it is what keeps the old promise: scrolling still happens
+  `Editor::follow_playhead`, and it is what keeps the old promise: scrolling still happens
   by moving the playhead, by whatever means it already moves — a key, the ruler, an audio sync.
   What changed is that a playhead moving *inside* the window now moves nothing. Playback at zoom
   pages once a screenful instead of sliding continuously, keeping an eighth of a screen behind the
   direction of travel, and one rebuild a screenful is the cost the cache was written for.
-- **Only `XOf` and `FrameAt` changed.** Every placement and both hit tests already went through
+- **Only `x_of` and `frame_at` changed.** Every placement and both hit tests already went through
   that pair, so segment fills, overlay bands, the playhead and every drag followed for free. The
   pair being each other's exact inverse is the thing most likely to break and the thing
   `tools/ui/zoom.bcs` spends most of its assertions on — a scrub is the one gesture that goes
   through both.
 - **The scrollbar is hidden, not collapsed, when there is nothing to scroll.** Collapsing it would
-  hand its ten pixels to the preview pane, and the pane's height is what `ApplyPreviewSize` divides
+  hand its ten pixels to the preview pane, and the pane's height is what `apply_preview_size` divides
   to choose a composite size — so zooming the timeline could rebuild every cached decoder and its
   scaler context. It would also move the strip out from under a pointer in the middle of turning a
   wheel on it. Ten pixels of nothing is much the cheaper of the two.
-- **`SyncTimelineScroll` reads `Scroll`, never `ValueChanged`.** `Scroll` is raised only by a user
-  gesture; `ValueChanged` would be raised by this method itself, on every frame of playback, and
-  the loop would be silent rather than obvious.
+- **The scrollbar only ever writes through `Editor::scroll_to`**, from a press or a drag on it.
+  It is drawn from the editor's window on every paint and never writes back on its own, so
+  playback moving the window cannot loop through it.
 
 **Keyframe marks appear in the ruler when the window is short enough to aim at one.** A cut that
 lands on a keyframe lets the whole export be stream-copied rather than re-encoded, and that was
 invisible until an export had already started and mentioned it in passing. They are drawn only
-below `MaxTickWindowFrames`: at zoom 1 an hour of screen recording holds several thousand and the
+below `MAX_TICK_WINDOW_FRAMES`: at zoom 1 an hour of screen recording holds several thousand and the
 lane would be a solid bar, which is noise wearing the shape of information. They are cached on the
 same key as the waveform, so the repaint the playhead causes every frame rebuilds neither.
 
-**No ruler text.** `OnRender` runs on every playhead move, which during playback is every frame,
-and `FormattedText` per tick per frame is exactly the cost the thumbnails were removed for. Where
+**No ruler text.** The strip is painted on every playhead move, which during playback is every
+frame, and laying out text per tick per frame is exactly the cost the thumbnails were removed for. Where
 the window sits is said once, in the status line, when the zoom changes.
 
 ## Placing an overlay
 
 Two questions, deliberately separated, because one keypress used to answer both silently.
 
-**What** is answered by a card — `EditorMode.OverlaySource`, a mode rather than a panel that
+**What** is answered by a card — `EditorMode::OverlaySource`, a mode rather than a panel that
 swallows keystrokes, so its digits resolve through the key map like every other key and a
 scripted run presses them exactly as a user does. Three choices, all of which collapse to the
 same `OverlayContent` — which source, from which of its frames, for how long — after which the
-kind is forgotten. The arithmetic is `BertCut.Core.Edits.OverlayPlacement`, in Core so it is
+kind is forgotten. The arithmetic is `bc_core::edits::overlay_placement`, in Core so it is
 testable without a window.
 
 There is a fourth way in, and it does not come through the card. **`O` in crop mode lays the
@@ -376,21 +402,21 @@ picture, so without it a square cannot be cut out of a 4:3 recording and laid ov
 and the one path that could was reachable only for the base under the marks. It is opt-in, so
 the one-step flows are exactly as they were.
 
-- **The canvas becomes the footage, not the frame.** `CanvasSize` answers the mode with the
-  overlay source's own size and `PreviewProject` stages a document whose output is that size,
+- **The canvas becomes the footage, not the frame.** `canvas_size` answers the mode with the
+  overlay source's own size and `preview_project` stages a document whose output is that size,
   crops off, with the clip covering the whole of it — so the picture on screen is the clip's own,
-  filling the pane at its own shape. That is what makes `ToSourcePixels` an identity here and
+  filling the pane at its own shape. That is what makes `to_source_pixels` an identity here and
   `Src` fall out of the drag with nothing to map. A box drawn on a letterboxed picture would be
   measured in a space it was not drawn in, which is the mistake the crop's canvas rule already
   exists to prevent. `previewSize` in the harness `state` line is the only thing in a run that
   shows which canvas was used, and `tools/ui/overlay-place.bcs` overlays a 16:9 file onto a 4:3
   project for exactly that reason — on a source already the output's shape, a canvas that
   quietly stayed the output's looks identical to one that did not.
-- **`PendingRange` freezes and the playhead is held inside it.** The playhead there runs through
+- **`pending_range` freezes and the playhead is held inside it.** The playhead there runs through
   the clip's own picture to find a frame worth drawing on — `,` and `.` are bound for it — so
   reading a position off it would move a clip nobody is looking at. Aiming a clip and choosing
   its content are the two questions this feature keeps apart, and only one of them is being
-  asked. The clamp lives in the `Playhead` setter so a key, the ruler and a scripted scrub are
+  asked. The clamp lives in `set_playhead` so a key, the ruler and a scripted scrub are
   all safe without any of them knowing about the mode.
 - **`Enter` hands back to aiming and `Esc` goes back too.** Neither commits: a region is part of
   what the clip shows, and the clip is not in the document yet. Escape backs out of the thing
@@ -399,12 +425,12 @@ the one-step flows are exactly as they were.
   reshaped to the region's ratio at the width it already had rather than dropped back in the
   corner, so an aim already taken survives. The delivered size does not move: a cut-out is laid
   over the picture, never taken out of it.
-- **There is one `PendingRect` and, for the length of this, two rectangles wanting it.** The
-  destination waits in `_pendingDest` — they cannot share a field across the step without one of
+- **There is one `pending_rect` and, for the length of this, two rectangles wanting it.** The
+  destination waits in `pending_dest` — they cannot share a field across the step without one of
   them being lost, and the destination is the one nobody is looking at.
 
-**Where** is answered by the playhead. `PendingRange` is a function of it, recomputed in the
-`Playhead` setter, so moving the playhead by any means — a key, the ruler, an audio sync —
+**Where** is answered by the playhead. `pending_range` is a function of it, recomputed in
+`set_playhead`, so moving the playhead by any means — a key, the ruler, an audio sync —
 carries the clip and its ghost band along. Two rules follow:
 
 - **The content never changes while the clip is being aimed.** It is what the user chose. This
@@ -413,15 +439,15 @@ carries the clip and its ghost band along. Two rules follow:
 - **A clip stops against what is in the way rather than being cut down by it.** The length was
   settled by the choice, and a clip that quietly came out shorter would break that promise.
   Truncation survives only for a gap smaller than the content, where no position fits. The
-  payoff is that this path can never overlap an existing clip, so `AddOverlay`'s truncation of
+  payoff is that this path can never overlap an existing clip, so `add_overlay`'s truncation of
   its neighbours cannot fire from here — a hazard removed by construction rather than by a
-  special case. `OverlayPlacementTests` pins both as properties over every playhead position.
+  special case. `overlay_placement_tests` pins both as properties over every playhead position.
 
 Marks name *what*, never *where*. A leftover mark cannot drag a placement away from where the
 user is looking, because the placement always starts at the playhead. They are not spent on
 commit either: a crop *is* the range they named, but an overlay only borrowed them.
 
-`IsPlacing` asks for `Crop or Overlay` by name rather than "not Normal" — `RectEditor` watches
+`is_placing` asks for `Crop or Overlay` by name rather than "not Normal" — `RectEditor` watches
 it, and a box appearing behind the card would answer a question nobody had asked yet.
 
 ## Exporting
@@ -430,7 +456,7 @@ One button and one save dialog. What comes out is decided by the name the user t
 the edit does to the pixels — never by a settings page, because a settings page is where an
 editor stops being the fast way to do three things.
 
-- **The out point is what decides whether the video can be copied.** `FindLosslessBlocker` checks
+- **The out point is what decides whether the video can be copied.** `find_lossless_blocker` checks
   every flat segment's source start; after a ripple delete of `[in, out)` the kept segments start
   at source frame 0 and at `out`, and frame 0 is always a keyframe. So `out` is the only boundary
   that can fail, and `Shift+K` (`SnapMarksToKeyframes`) walks it forward to the next one. Forward
@@ -438,7 +464,7 @@ editor stops being the fast way to do three things.
   quietly keeping frames is worse than quietly losing a few they can see are gone.
 - **It is said when it can still be acted on.** The status line after a ripple delete names
   whether the edit exports by copying or will re-encode, and names `Shift+K` when that is the
-  reason. `SnappedBoundaries` had computed this from the beginning and nothing read it; the
+  reason. `snapped_boundaries` had computed this from the beginning and nothing read it; the
   blocker was reported from inside a running export, which is after the only moment a user could
   do anything with it.
 - **`Shift+K` searches in timeline frames rather than converting into source space and back.**
@@ -464,7 +490,7 @@ picks the mode, and there is no second dialog and no new setting.
   `GifBlocker` is checked before any work and named in the status line, because a progress bar
   that runs for two minutes and produces something unusable is worse than a refusal.
 - **Never scaled up.** Enlarging a frame inside a 256-colour palette adds bytes and no detail, so
-  `GifMaxWidth` is a ceiling and a narrower delivered size wins.
+  `gif_max_width` is a ceiling and a narrower delivered size wins.
 
 **A GIF imports as a segment too**, and needed nothing but the file dialog filters — it probes
 through `MediaProber` unchanged. It is the awkward source on both counts: no audio, and a rate
@@ -485,16 +511,16 @@ back — so the memo is thrown away and the next launch re-probes.
 
 ## Saving one frame
 
-`F` writes the frame under the playhead out as a PNG, through `Png.Save`, which the tests and
+`F` writes the frame under the playhead out as a PNG, through `png::save`, which the tests and
 `dump-preview` already used.
 
 **It renders again at the delivered size rather than saving what is on screen**, through
-`PreviewEngine.ForStill`. The delivered size is that engine's *render* size; its output format
+`PreviewEngine::for_still`. The delivered size is that engine's *render* size; its output format
 stays the project's, because crops are measured against it. The pump
 composites at the size the preview is *displayed* at, which is the delivered size over an integer
 divisor of up to four — so saving the buffer on screen would hand back a quarter-resolution still
 of a 4K recording and say nothing about it. A throwaway `PreviewEngine` on a background thread is
-how `PreviewEngineTests` already drives one with no window, and it leaves the pump's decoders,
+how `preview_engine_tests` already drives one with no window, and it leaves the pump's decoders,
 ring and read-ahead untouched, so pressing `F` during playback costs the picture nothing.
 
 ## Looping the marked range
@@ -513,13 +539,17 @@ the seam, nudge a mark, watch again without stopping.
 
 ## Never launch the GUI
 
-`dotnet run --project src\BertCut.App` — and `BertCut.exe` — put a real window on the
-user's screen, take keyboard focus, and compete with whatever they are doing. They multitask
-while you work. **Do not run either, ever**, including "just to check something quickly". The
-only exception is the user explicitly asking you to launch it.
+`BertCut.exe` — `cargo run -p bertcut`, `target\debug\BertCut.exe`, `target\release\BertCut.exe`,
+`publish\BertCut.exe` — puts a real window on the user's screen, takes keyboard focus, and
+competes with whatever they are doing. They multitask while you work. **Do not run it, ever**,
+including "just to check something quickly". The only exception is the user explicitly asking
+you to launch it. Building it is fine; nothing in a build or a test run starts it.
 
-To exercise or see the UI, use the harness. It hosts the same `MainWindow`, in-process and
-parked offscreen, and never reaches the user's screen.
+To exercise or see the UI, use the harness. It runs the same `Editor` and the same `Shell` the
+window does and **creates no window at all**, so there is nothing that could reach the screen.
+
+Nothing else may put a window up either. The tests in `bc-ui` create an `AppWindow` and never
+show it; keep it that way, and never call `AppWindow::show` or `run` from a test or a tool.
 
 `pwsh .\install.ps1 -Local [-Build] [-Watch]` puts this checkout's `publish\` into the real install
 (`docs/build-and-release.md`, "Installing from the command line"). It closes the user's installed
@@ -530,43 +560,63 @@ user asked for local installs.
 ## Building and testing
 
 ```powershell
-dotnet build C:\Source\bertcut\BertCut.slnx
-dotnet test  C:\Source\bertcut\BertCut.slnx
+cargo build --workspace
+cargo test  --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+pwsh tools\run-ui-scripts.ps1          # every tools\ui\*.bcs through the harness
 ```
 
-**Build the solution, not a csproj.** The solution pins `x64`, so it builds to
-`bin\x64\Debug\`; building a csproj on its own defaults to `AnyCPU` and writes to `bin\Debug\`
-instead. Do that and you will run a stale binary and conclude your change did nothing.
+Run them from the repository root. The test, clippy and fmt lines are what CI runs (its tests in
+`--release`), and a clippy warning or an unformatted file fails a release, so run them before
+calling a change done. `cargo fmt` reflows a lot: format before you patch a file by exact text.
 
-Warnings are errors (`TreatWarningsAsErrors`), code style is enforced in the build, nullable is
-on. The solution is the new `.slnx` format. A new project needs a `<Platform Project="x64" />`
-entry there.
+- **Tests are one integration binary per crate**, `tests/all/main.rs`, with a module per area.
+  The libraries have `test = false`, so a `#[cfg(test)]` module inside `src/` never runs. Put
+  a new test in `tests/all/`.
+- **The debug profile optimises dependencies and `bc-core`** (see `Cargo.toml`). Unoptimised,
+  the audio correlation tests are most of a run.
+- **The C runtime is linked statically** (`.cargo/config.toml`), so the package carries no
+  redistributable.
+- **`Cargo.lock` holds `ureq` at 3.5.0.** Velopack pulls it in, and 3.6 switches to a TLS
+  backend (`aws-lc-sys`) that needs NASM and does not build here. Do not `cargo update` it
+  without checking that; `--locked` in CI and the scripts is what keeps it pinned.
+- **The `velopack` crate and the `vpk` tool must be the same version**, 1.2.161 today. The
+  workflows and `install.ps1` name it; change all of them together.
 
 FFmpeg lives in `tools/ffmpeg/` (gitignored, ~200 MB, reproduced by `tools/fetch-ffmpeg.ps1`).
-It is already installed here. Tests that need it skip when it is absent.
+It is already installed here. Tests that need it skip when it is absent. It is DLLs only, with
+no headers and no import libraries, which is why `bc-ffmpeg-sys` holds bindings generated once
+by `tools/gen-ffmpeg-bindings.ps1` and loads the libraries by path at run time: a stale system
+FFmpeg can never be picked up, and a build needs no libclang. A debug build finds `tools/ffmpeg`
+by walking up from the executable to the directory holding `Cargo.lock`.
 
-The application icon is `src/BertCut.App/Assets/app.ico`, checked in and drawn by
+The application icon is `src/crates/bertcut/app.ico`, checked in and drawn by
 `tools/make-icon.ps1`. Change the mark in the script and re-run it rather than editing the file:
 each of the eight sizes in it is composed for the size it is displayed at, and the small ones
-are deliberately not the 256 scaled down. It is what `ApplicationIcon` embeds in `BertCut.exe`
+are deliberately not the 256 scaled down. It is what `app.rc` embeds in `BertCut.exe`
 and what the workflows and `scripts/pack.ps1` hand to `vpk`.
 
 ## Releasing
 
 **The tag is the release.** No file carries a version: `git push origin vX.Y.Z` and
-`.github/workflows/release.yml` tests, publishes self-contained, packs with Velopack, uploads six
+`.github/workflows/release.yml` tests, builds, packs with Velopack, uploads six
 assets to a GitHub Release and opens a winget PR. `unstable.yml` does the same off every push to
 `main`, on its own channel and its own rolling pre-release, and the two cannot reach each other.
-Installed copies update themselves from that feed through `UpdateService`; the app's own `Main`
-runs `VelopackApp.Build().Run()` first, which is why `App.xaml` is a `Page` rather than the
-`ApplicationDefinition`.
+The version reaches the executable through `BERTCUT_VERSION`, which `bertcut`'s `build.rs` bakes
+in; an unstamped build calls itself `0.0.0-dev`. Installed copies update themselves from that
+feed through `bertcut::updates`, and `main` runs Velopack's installer hooks before anything else.
+
+`scripts/publish.ps1 -Version <v>` is the one place a package directory is made: a release
+build, then `publish\` holding `BertCut.exe` with `ffmpeg\` beside it. The workflows,
+`scripts/pack.ps1` and `install.ps1 -Build` all go through it.
 
 Two things about this repo in particular, both of which fail silently:
 
-- **A package is only as good as `tools/ffmpeg` was at publish time.** It is gitignored, and the
-  `None` glob that carries it into the output matches nothing when it is absent — so the publish
-  succeeds and the installer has no decoder in it. CI fetches it before the *tests*, not just
-  before the publish, because the ffmpeg-dependent tests skip silently too.
+- **A package is only as good as `tools/ffmpeg` was at publish time.** It is gitignored, and a
+  package staged without it would install cleanly and decode nothing. `publish.ps1` fetches it
+  and refuses to finish without `publish\ffmpeg\ffmpeg.exe`. CI fetches it before the *tests*,
+  not just before the publish, because the ffmpeg-dependent tests skip silently too.
 - **Nothing may be written to `%LOCALAPPDATA%\BertCut`.** That is the Velopack install directory
   and the installer empties it on every update. See **State** below.
 
@@ -576,11 +626,15 @@ Full detail, including the winget manifest and how to exercise the update path l
 ## The harness
 
 ```powershell
-$harness = "C:\Source\bertcut\tools\BertCut.Harness\bin\x64\Debug\net10.0-windows\BertCut.Harness.exe"
+cargo build -p bc-harness
+$harness = "C:\Source\bertcut\target\debug\bertcut-harness.exe"
 
 & $harness --script C:\Source\bertcut\tools\ui\smoke.bcs
 & $harness -c "sample c.mp4 6; open c.mp4; goto 90; shot check"
 ```
+
+`tools\run-ui-scripts.ps1` builds it and runs every script in `tools\ui`, or one with
+`-Script <name>`. CI does not run them, because several assert on real-clock playback.
 
 Each command echoes `OK <command>`; captures print `SHOT <absolute path>` on their own line —
 `Read` those paths to look at the UI. Exit codes: 0 pass, 1 a command or assertion failed,
@@ -623,9 +677,8 @@ wheel <frame> [notches]     turn the wheel over the strip at that frame, which z
                             command that only said how far to turn would leave it undriven.
                             One notch is one press of `=`. Negative zooms out.
 scroll-timeline <frame>     move the strip's window to begin there, which is what the
-                            scrollbar's thumb writes. The thumb's own drag is a stock WPF
-                            Track and has nothing of ours in it, so this enters where its
-                            Scroll handler does.
+                            scrollbar's thumb writes: `Editor::scroll_to`, which is where
+                            a drag on the thumb ends up.
 draw-rect <x0> <y0> <x1> <y1> [shift]
                                     drag a new crop or overlay box out on the preview, in
                                     canvas pixels — the only gesture that gives a box a shape
@@ -640,7 +693,8 @@ drag-rect-corner <x0> <y0> <x1> <y1> [shift]
 drag-rect-side <x0> <y0> <x1> <y1>  grab the side handle nearest the first point and drag it
                                     to the second, which moves that one edge. Free boxes only.
 goto <frame> | play | stop | tick [n] | sleep <ms> | reset | close | settle [ms]
-shot <name> [element]       PNG of the window, or of any x:Name'd element
+shot <name> [element]       PNG of the window, or of any named node (Timeline, PreviewPane,
+                            StatusLabel, Toolbar, OverlaySourceCard, ...)
 dump-preview <name>.png     the composited video frame alone, no interface
 state                       one JSON line: playhead, duration, marks, mode, hasMedia, crops,
                             overlays, segments, selectedSegment, overlaySourceStart,
@@ -669,7 +723,7 @@ assert-zoom <n>                       how far the strip is zoomed, 1 being all o
 assert-visible-range <start> <len>    the span the strip is showing. Zoom alone does not say
                                       it: the window is anchored on the playhead and clamped
                                       at both ends
-assert-marks <in> <out> | assert-no-marks| assert-no-marks    an overlay of the marked range borrows the marks
+assert-marks <in> <out> | assert-no-marks    an overlay of the marked range borrows the marks
                                              without spending them, and nothing else shows it
 assert-muted | assert-unmuted
 assert-has-media | assert-no-media | assert-unlocked <path>   (exclusive open, so it
@@ -677,53 +731,58 @@ assert-has-media | assert-no-media | assert-unlocked <path>   (exclusive open, s
 ```
 
 Options: `--out <dir>`, `--state-dir <dir>`, `--keep-state`, `--timeout <sec>`,
-`--busy-timeout <ms>`, `--keep-going`, `--audio`, `--verbose`.
+`--busy-timeout <ms>`, `--keep-going`, `--audio`, `--scale <n>`, `--verbose`.
+
+`--scale` is the display scale the preview is sized for, which otherwise is the system's. Pass
+it when a script's `previewSize` must not depend on the machine it runs on.
 
 ### Rules
 
-**The mouse is not synthesised.** No cursor is over an offscreen window and the only real one
-belongs to the user, so `select-overlay` and `drag-overlay` drive `TimelineControl`'s own
-`PointerDown`/`PointerMove`/`PointerUp` — the three methods its mouse handlers call — at points
-the control works out from a frame number. Everything above the OS input layer is therefore
+**The mouse is not synthesised.** There is no window for a cursor to be over and the only real one
+belongs to the user, so `select-overlay` and `drag-overlay` drive `Strip`'s own
+`pointer_down`/`pointer_move`/`pointer_up` — the three methods the window procedure calls — at points
+the strip works out from a frame number. Everything above the OS input layer is therefore
 under test: the hit test, the grab offset, the pixel-to-frame arithmetic. Keep new pointer
-gestures in that shape rather than in the event handlers, or they become undrivable.
+gestures in that shape rather than in the window procedure, or they become undrivable.
 
 **Prefer the cheapest tier.** Anything about *video* pixels — where a crop landed, which frame
 shows after a ripple delete, whether an overlay is in the right place — belongs in
-`tests/BertCut.Core.Tests` against `PreviewEngine.Canvas` with `Png.Save`, with no window at
-all. See `PreviewEngineTests`. Use the harness for questions about the *interface*.
+`bc-media`'s tests against `PreviewEngine::canvas` with `png::save`, with no interface at
+all. See `preview_engine_tests`. A rule about the editor's *state* (what a key does in a mode,
+where the playhead may go) belongs in `bc-app`'s tests, against an `Editor` from
+`bc-test-support`. Use the harness for questions about the *interface*.
 
 **A run is silent unless you ask for sound.** The harness injects a null audio sink, so the
 whole playback path runs — decoders, segment boundaries, the clock the playhead follows — into
 something that consumes it at real time and discards it. `--audio` lets it reach the speakers,
-which is as intrusive as putting the window on screen; do not pass it without being asked to.
+which is as intrusive as putting a window on screen; do not pass it without being asked to.
 
-**Every file question goes through `IFilePicker`, and the harness's answers from the script.**
+**Every file question goes through `FilePicker`, and the harness's answers from the script.**
 `OpenFile`, `ImportSource`, `AppendSource`, `ChooseOverlayFile`, `SaveFrame` and `Export` ask
 through the window's picker — the Windows dialog in the app, which is owned by the desktop and
-*would* appear on the user's screen no matter where the window is parked. A run is given
+*would* appear on the user's screen. A run is given
 `FakePicker` instead. Unposed, those intents are still refused and the replacement named
 (`open`/`import`/`append`); after `pose-pick <path>|cancel` the next one runs by its own key,
 and `assert-picked open|save [title]` says what it asked. `tools/ui/picker.bcs` is the script.
 A new place that asks for a file asks the picker, never a dialog of its own.
 
-**One editor per state root.** `SingleInstance` (mutex and pipe named from `AppPaths.Root`, so a
-scratch root never meets the user's editor) is claimed in `Main` after Velopack's hooks; a second
-launch sends its path and exits, and `MainWindow.HandOff` opens it as `Ctrl+O` would. The harness
-never runs `Main`, so it never claims anything. What arrives on the pipe is checked by
-`LaunchArgs.IsAcceptablePath` — the pipe is open to everything the user runs.
+**One editor per state root.** `SingleInstance` (mutex and pipe named from `app_paths::root()`, so a
+scratch root never meets the user's editor) is claimed in `main` after Velopack's hooks; a second
+launch sends its path and exits, and the first brings its window forward and opens the path as
+`Ctrl+O` would. The harness never runs `main`, so it never claims anything. What arrives on the pipe is checked by
+`LaunchArgs::is_acceptable_path` — the pipe is open to everything the user runs.
 
 **The app's picker is BertBrowser when it is installed, and the Windows dialog otherwise.**
 `BertBrowserPicker` makes a pipe, starts BertBrowser with `--pick open|save --reply-pipe <name>`
-(`BertBrowserArgs`), and reads one line back — the path — or an empty close, which is backing out.
+(`bert_browser::build_args`), and reads one line back — the path — or an empty close, which is backing out.
 Every failure lands on the Windows dialog or on "nothing chosen": not installed, older than
-`BertBrowserLocator.LastWithoutPicking` (an older copy opens an ordinary window and never answers),
+`LAST_WITHOUT_PICKING` (an older copy opens an ordinary window and never answers),
 failing to start, or not connecting in 8 s. After it connects there is no timeout, so the status bar
 grows a Cancel that hangs up. A save is only answered with *where*; overwriting is asked about here,
 because this is the app that writes. Which copy: `BERTCUT_BERTBROWSER` if set, then the one that
 registered itself (`HKCU\Software\BertBrowser` `PickerExe`, written by every BertBrowser start that
 understands `--pick` — so a source build is found, version unasked), then an installed one past the gate. None of this runs under the harness, which is given `FakePicker`; the locator and the
-arguments are pinned in `BertBrowserTests`, and BertBrowser's half in its own `tools/ui/pick.bbs`.
+arguments are pinned in `bert_browser_tests`, and BertBrowser's half in its own `tools/ui/pick.bbs`.
 
 **Do not compare UI screenshots pixel for pixel.** Text rasterisation varies with font version
 and DPI. Captures are for looking at; assert through `state`, `assert-status` and
@@ -732,18 +791,19 @@ ffmpeg-deterministic.
 
 **Playback assertions must be bounded.** Playback runs off a real clock — the audio device's
 own position at 1x forward, a stopwatch otherwise — so use `assert-frame-between`. For an exact
-frame, `goto` there. And `sleep` does not advance playback on its own: it blocks the dispatcher
-thread, so the composition tick cannot fire. Follow a `sleep` with `tick`. `tools/ui/playback.bcs`
+frame, `goto` there. And `sleep` does not advance playback on its own: it sleeps the one thread
+everything happens on, so nothing ticks meanwhile. Follow a `sleep` with `tick`: `Editor::tick`
+derives position from elapsed time, so one call catches up. `tools/ui/playback.bcs`
 is the script for this ground, including a run of scrubs — the gesture that used to freeze the
 window for the length of a seek apiece.
 
 **`settle` waits for the picture, and it loops.** Frames are composited on the pump's thread,
-so the dispatcher going quiet no longer means the frame is ready; `Settle` waits for the pump
-too, and every command that changes anything ends in a `Settle`, so captures need nothing of
+so the editor having nothing queued does not mean the frame is ready; `Session::settle` waits for
+the pump too, and every command that changes anything ends in one, so captures need nothing of
 their own. It loops because presenting a frame can ask for another: the preview pane sizes
 itself to the picture, so the first frame of a newly opened video is what settles how much
 detail is worth compositing, and that answer sends it back to be rendered again at the size it
-should have been. The stopping condition is `EditorViewModel.PreviewSettled` — the frame on
+should have been. The stopping condition is `Editor::preview_settled` — the frame on
 screen is the playhead's — not "the pump is idle".
 
 ## State
@@ -752,20 +812,20 @@ The app keeps sessions, key bindings, audio envelopes, timestamp indices and the
 capability probe under `%USERPROFILE%\.bertcut`, autosaves every 750 ms, and restores by content
 key — so without isolation a test run would be
 restored into the user's editor next time they opened the same file. `BERTCUT_STATE_DIR`
-relocates that root (`BertCut.Core.Session.AppPaths`); the harness points it at a scratch
+relocates that root (`bc_core::session::app_paths`); the harness points it at a scratch
 directory per run and deletes it afterwards. `--keep-state` keeps it, which is how session
 restore gets tested across two runs.
 
-**`dotnet test` isolates itself the same way**, through a module initializer
-(`TestStateRoot`) rather than a fixture, because several test classes locate ffmpeg in their
-constructor and it has to be in place before the first one is built. This became necessary when
-the caches below were added: probing a file now *writes* one as an ordinary part of its job, so
-every test that probed a temporary clip was leaving an index behind in the real profile for a
-file that had already been deleted.
+**`cargo test` stays out of the profile by never asking for the root.** Only `main` and the
+harness ask `app_paths` where state lives. Everything below them is handed its directories: an `Editor`
+takes `StatePaths`, the caches are built `in_directory`, and the session store has `_in` forms.
+Tests pass a temporary directory (`bc-test-support`'s `Rig` does it for an editor). Keep it that
+way: probing a file *writes* an index as an ordinary part of its job, so a test that reached the
+real root would leave one behind in the profile for a clip that has already been deleted.
 
 **It is the profile rather than `%LOCALAPPDATA%\BertCut` because that is now the Velopack install
 directory, and the installer deletes it** on install and on every update. State kept there would
-survive exactly until the first update landed. `AppPaths.MigrateLegacyData` moves what earlier
+survive exactly until the first update landed. `app_paths::migrate_legacy_data` moves what earlier
 builds left behind, once, and is skipped entirely when `BERTCUT_STATE_DIR` is set — a scripted run
 must not reach into the real profile in either direction. Nothing new goes under `%LOCALAPPDATA%`.
 
@@ -779,12 +839,12 @@ Everything under `cache/` is keyed by **content key**, so it survives a rename a
 never orphaned by an edit. Three things live there, and the first rule is about all of them.
 
 **They share a directory per content key, so nothing may delete one wholesale.** `peaks.bin` and
-`index.bin` sit in the same `cache/<contentKey>/` a filmstrip used to. `FilmstripCache.Trim` was a
+`index.bin` sit in the same `cache/<contentKey>/` a filmstrip used to. The filmstrip cache's trim was a
 recursive directory delete and ran at every startup with a zero budget — which made every
 directory over budget — so the audio envelope was deleted on every launch and rebuilt by a full
 audio decode on the first open after each one. Nothing pointed at the cause, because the cost
-landed on the next thing the user did rather than where it was spent. `PurgeThumbnails` removes
-files and only then an emptied directory; `AudioPeaksCache.Trim` evicts by last access against a
+landed on the next thing the user did rather than where it was spent. `purge_thumbnails` removes
+files and only then an emptied directory; `AudioPeaksCache::trim` evicts by last access against a
 byte budget, which is the eviction it never had.
 
 - **`peaks.bin`** — the 100 Hz min/max envelope, built in the background per source, feeding the
@@ -794,45 +854,43 @@ byte budget, which is the eviction it never had.
   every open, every append and every session restore of a file already indexed, and
   `SourceIndex`'s own remarks had claimed it was cached on disk since before anything wrote it.
   About 864 KB an hour at 30 fps.
-- **`ffmpeg-capabilities.json`** — `FfmpegCapabilityCache`. Fingerprinted by the exe's path,
+- **`ffmpeg-capabilities.json`** — `CapabilityCache`. Fingerprinted by the exe's path,
   length and write time, so a hit launches **nothing at all**, not even `-version`, whose banner is
   stored rather than re-read. What it removes is five to eight ffmpeg child processes running
-  synchronously on the UI thread *before `MainWindow` is constructed*, each mapping ~139 MB of
+  synchronously on the UI thread *before the window exists*, each mapping ~139 MB of
   shared libraries: measured at 612 ms on this machine with a warm file cache, and worse cold. An
   update changes the fingerprint; an encoder that fails to initialise invalidates the file.
 
-Both new caches count their process launches (`FfmpegRuntime.ProbeLaunches`,
-`MediaProber.ProbeLaunches`) so the rule can be pinned by counting rather than by timing, which is
-the trade `VideoDecoder.SeekCount` already makes: the cost is real, but a stopwatch in a test
+Both new caches count their process launches (`FfmpegRuntime::probe_launches`,
+`MediaProber::probe_launches`) so the rule can be pinned by counting rather than by timing, which is
+the trade `VideoDecoder::seek_count` already makes: the cost is real, but a stopwatch in a test
 fails on a busy machine.
 
 Session restore probes its sources **together** rather than one at a time. A restore sits between
 launching and being able to edit, and serially a session holding three sources waited out three
 probes end to end.
-## Measured behaviour of the offscreen window
+
+## What the harness is, measured
 
 Worth knowing, because each of these was checked rather than assumed:
 
-- **Captures are real.** `RenderTargetBitmap` re-renders the visual tree in software, so
-  window position, occlusion and whether the compositor ever presented it are irrelevant. The
-  harness fails a `shot` that comes back a single flat colour.
-- **Size is the client area**, ~1167x725 for the 1180x760 window. Measuring the window itself
-  gives the outer size and leaves a blank strip where the title bar would be.
-- **An element capture is re-hosted at the origin.** `RenderTargetBitmap.Render` applies a
-  visual's offset within its parent, so rendering a child straight into a bitmap of that
-  child's size draws it at its *window* coordinates — `shot x Timeline` came back blank
-  because the strip sits 600 px down, and everything else came back with a margin on two
-  sides and its far edges cropped. `Capture.AtOrigin` paints through a `VisualBrush` to
-  normalise that, so it is still a software re-render of the live tree.
-- **`CompositionTarget.Rendering` does fire** for a window that is never presented, so
-  playback advances in real time — but only while the dispatcher is pumping. `sleep` is a
-  `Thread.Sleep` on the dispatcher thread and blocks it, so `play; sleep 600` alone leaves
-  the playhead where it was. `play; sleep 600; tick` moves it 18 frames at 30 fps, which is
-  what `tick` is for: `Tick` derives position from elapsed time, so one call catches up.
-- **The window reaches the foreground exactly once**, during the first layout pass, through no
-  event this process is told about. `ShowActivated=false`, `WS_EX_NOACTIVATE`, disabling the
-  window and refusing WPF focus all fail to prevent it. `ForegroundGuard` polls at 10 ms and
-  hands the foreground straight back; sampling from another process at 15 ms sees no transition
-  at all. If a run ever reports more than one correction, something new is activating it.
-- **Animations are settled before a capture** — `MainWindow.SettleAnimations` clears the
+- **There is no window.** `Session` holds an `Editor`, a `Shell` and a `Graphics`, lays the shell
+  out at a fixed 1167x725 (the client area the app opens at) and calls the same `sync`, `paint`,
+  `invoke` and pointer methods `AppWindow` does. Nothing is created that could be shown, focused
+  or brought forward. The C# harness hosted a real window parked offscreen, and on this machine
+  it reached the screen anyway.
+- **Captures are real.** `shot` paints the live shell into a WIC bitmap through the same `Scene`
+  replay the window uses, so it is what the window would draw, not a screen grab. The harness
+  fails a `shot` that comes back a single flat colour.
+- **An element capture is the window's capture, cropped** to that node's rectangle. A node that
+  is hidden has no rectangle and the `shot` fails saying so.
+- **Nothing advances between commands.** There is no message loop: `settle` is the loop, and it
+  ticks the editor while the transport runs. `play; sleep 600` alone leaves the playhead where it
+  was; `play; sleep 600; tick` moves it 18 frames at 30 fps.
+- **Animations are settled before a capture** — `Shell::settle_animations` finishes the
   settings, card and toast fades, so the same overlay captured twice is byte-identical.
+- **The preview pump is a real thread** in a run, so anything that depends on what it has
+  composited goes through `settle`. A capture taken without one can show the previous frame.
+- **Sample clips are deterministic.** `sample` and its siblings write their own WAV from a port of
+  .NET's seeded `Random`, so the audio fixtures are the ones the C# harness made and the sync
+  scripts' expected offsets still hold.

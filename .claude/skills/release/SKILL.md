@@ -26,11 +26,16 @@ the way to stage something privately.
 git fetch origin
 git status -sb                      # clean tree, main in sync with origin/main
 git rev-parse HEAD origin/main      # must match — the tag builds what's on the branch
-dotnet test C:\Source\bertcut\BertCut.slnx -c Release
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --release --locked
+pwsh tools\run-ui-scripts.ps1       # the interface scripts; CI does not run these
 git tag --sort=-v:refname | head -3 # the last version, to pick the next one
 ```
 
-A red test fails the release *after* the tag exists, which is the annoying case. Run it locally.
+A red test, a clippy warning or an unformatted file fails the release *after* the tag exists, which
+is the annoying case. Run all of it locally. The interface scripts use the windowless harness, so
+they put nothing on screen.
 `main` is built and tested on every push too, so
 `gh run list --workflow=unstable.yml --branch main --limit 1` says whether the commit you are about
 to tag is already green — check it, but run the suite locally anyway if that run hasn't finished.
@@ -59,7 +64,7 @@ gh run watch <id> --exit-status --interval 15
 ```
 
 Run the watch in the background and write the release notes (step 5) while it builds — the run
-takes several minutes (the ffmpeg cache and a ~140 MB upload) and the notes need reading the diff
+takes several minutes (a release build, the ffmpeg cache and the upload) and the notes need reading the diff
 anyway.
 
 ## 4. Verify what shipped
@@ -74,10 +79,12 @@ A healthy release has **six** assets: `Setup.exe`, `Portable.zip`, `-full.nupkg`
 Two size checks matter here, and both are BertCut-specific:
 
 - **The delta must be much smaller than the full package.** Same size means `vpk download github`
-  didn't find the previous release, and every installed copy takes a ~140 MB download.
-- **The full package must be ~140 MB, not ~50.** Most of it is the bundled FFmpeg; a small one
-  means the fetch step didn't run and the installer has no decoder in it. That build installs and
-  launches fine and fails the moment anyone opens a video.
+  didn't find the previous release, and every installed copy downloads the whole package. The
+  first release after the move from C# to Rust is the exception: every file but FFmpeg changed.
+- **The full package must be about 65 MB, not a few.** Nearly all of it is the bundled FFmpeg
+  (`BertCut.exe` itself is about 5 MB); a small one means the installer has no decoder in it.
+  `scripts/publish.ps1` refuses to stage that, so it should not happen, but it is the failure
+  that installs and launches fine and breaks the moment anyone opens a video.
 
 ## 5. Release notes
 
@@ -93,7 +100,7 @@ improvement", "audio", "much better overlay ux". Read the actual changes:
 ```powershell
 git log --oneline vPREV..vX.Y.Z
 git diff --stat vPREV..vX.Y.Z
-git show <sha> -- src/BertCut.App src/BertCut.Core/Edits   # what the user sees
+git show <sha> -- src/crates/bc-ui src/crates/bc-app src/crates/bc-core/src/edits   # what the user sees
 ```
 
 Write from what changed *for a user*, grouped by feature area, not by commit. Code comments in the
@@ -141,4 +148,4 @@ to find: `gh release delete vX.Y.Z --cleanup-tag`. For a transient failure, `gh 
 
 Tell the user: the version, the run result, the asset count, the full and delta sizes, the notes
 URL, and the winget job's outcome. Don't offer to launch the app to verify unless they ask — and
-if they do, it is the *installed* copy, never `dotnet run`.
+if they do, it is the *installed* copy, never one from `target\`.

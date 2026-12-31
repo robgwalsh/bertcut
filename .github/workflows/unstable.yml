@@ -30,9 +30,13 @@ jobs:
         with:
           fetch-depth: 0        # tags, so the last released version can be found
 
-      - uses: actions/setup-dotnet@v4
+      # rust-toolchain.toml names the channel; this installs it with the two components the checks
+      # need, and the cache keeps a run from compiling every dependency again.
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          dotnet-version: 10.0.x
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
 
       # The next patch after the last release, plus the run number: 1.1.2 -> 1.1.3-unstable.42.
       # SemVer compares dot-separated numeric identifiers numerically, so .10 is above .7 - which a
@@ -61,14 +65,24 @@ jobs:
         shell: pwsh
         run: ./tools/fetch-ffmpeg.ps1
 
+      # Release, so the tests share their artifacts with the build that is packed below.
+      # The tools/ui scripts are not run here: several assert on real-clock playback, which a
+      # loaded runner can miss. Run tools/run-ui-scripts.ps1 locally before a release.
       - name: Test
-        run: dotnet test BertCut.slnx -c Release
+        shell: pwsh
+        run: |
+          cargo fmt --all --check
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo test --workspace --release --locked
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # Builds BertCut.exe with the version baked in and stages publish\ with ffmpeg\ beside it.
+      # It fails if publish\ffmpeg\ffmpeg.exe is not there.
       - name: Publish
-        run: >
-          dotnet publish src/BertCut.App/BertCut.App.csproj -c Release
-          -r win-x64 --self-contained true -p:Platform=x64
-          -p:Version=${{ steps.ver.outputs.version }} -o publish
+        shell: pwsh
+        run: ./scripts/publish.ps1 -Version ${{ steps.ver.outputs.version }}
 
       # Deltas matter more here than on a release: an unstable copy takes an update on every push,
       # and ~140 MB of the package is FFmpeg that has not changed. The delta is built here, against
@@ -81,15 +95,15 @@ jobs:
       - name: Pack
         shell: pwsh
         run: |
-          dotnet tool install -g vpk
+          # The same version as the velopack crate in Cargo.lock: the two halves must agree.
+          dotnet tool install -g vpk --version 1.2.161
           # Absent on the first run, and during another run's upload window. vpk logs it and exits 0;
           # a full-only package is a correct release, just a fat one.
           vpk download github --repoUrl https://github.com/${{ github.repository }} `
             --token ${{ secrets.GITHUB_TOKEN }} --channel unstable --pre
-          $icon = if (Test-Path 'src/BertCut.App/Assets/app.ico') { @('--icon', 'src/BertCut.App/Assets/app.ico') } else { @() }
           vpk pack --packId BertCut --packVersion ${{ steps.ver.outputs.version }} `
             --packDir publish --mainExe BertCut.exe --packTitle BertCut `
-            --packAuthors "Rob Walsh" @icon --channel unstable
+            --packAuthors "Rob Walsh" --icon src/crates/bertcut/app.ico --channel unstable
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       # One rolling pre-release, so the README can link to it without the URL rotting - there is no

@@ -13,9 +13,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-dotnet@v4
+      # rust-toolchain.toml names the channel; this installs it with the two components the checks
+      # need, and the cache keeps a run from compiling every dependency again.
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          dotnet-version: 10.0.x
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Derive version from tag
         id: ver
@@ -23,8 +27,8 @@ jobs:
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       # tools/ffmpeg is gitignored and 155 MB, and it is what BertCut decodes and exports with.
-      # Without it the None glob in BertCut.App.csproj matches nothing, the publish succeeds, and
-      # the installer that comes out has no decoder in it - a failure with no error anywhere.
+      # Without it there is nothing to stage beside the executable, and the installer would have no
+      # decoder in it. scripts/publish.ps1 refuses to stage that.
       #
       # Restored before the *test* step, not just the publish: the ffmpeg-dependent tests skip
       # silently when it is absent, so a release would otherwise be cut against a fraction of the
@@ -42,33 +46,39 @@ jobs:
         shell: pwsh
         run: ./tools/fetch-ffmpeg.ps1
 
+      # Release, so the tests share their artifacts with the build that is packed below.
+      # The tools/ui scripts are not run here: several assert on real-clock playback, which a
+      # loaded runner can miss. Run tools/run-ui-scripts.ps1 locally before a release.
       - name: Test
-        run: dotnet test BertCut.slnx -c Release
+        shell: pwsh
+        run: |
+          cargo fmt --all --check
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cargo test --workspace --release --locked
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
-      # -p:Platform=x64 because this publishes a csproj rather than the solution, and the solution
-      # is where x64 is pinned. The FFmpeg DLLs are 64-bit only.
+      # Builds BertCut.exe with the version baked in and stages publish\ with ffmpeg\ beside it.
+      # It fails if publish\ffmpeg\ffmpeg.exe is not there.
       - name: Publish
-        run: >
-          dotnet publish src/BertCut.App/BertCut.App.csproj -c Release
-          -r win-x64 --self-contained true -p:Platform=x64
-          -p:Version=${{ steps.ver.outputs.version }} -o publish
+        shell: pwsh
+        run: ./scripts/publish.ps1 -Version ${{ steps.ver.outputs.version }}
 
       - name: Pack and upload Velopack release
         shell: pwsh
         run: |
-          dotnet tool install -g vpk
+          # The same version as the velopack crate in Cargo.lock: the two halves must agree.
+          dotnet tool install -g vpk --version 1.2.161
           # Fetch the previous release (if any) so vpk can build a delta package. Worth far more
           # here than in a normal app: ~140 MB of the package is FFmpeg, byte-identical between
           # releases, so a delta is a few MB and a missing one is the whole thing.
           # Fails on the very first release when the repo has none - that's fine.
           vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ secrets.GITHUB_TOKEN }}
           if ($LASTEXITCODE -ne 0) { Write-Host "No previous release found; building full package only." }
-          # Conditional so a release can be cut before the icon lands; vpk fails on a path that
-          # is not there.
-          $icon = if (Test-Path 'src/BertCut.App/Assets/app.ico') { @('--icon', 'src/BertCut.App/Assets/app.ico') } else { @() }
           vpk pack --packId BertCut --packVersion ${{ steps.ver.outputs.version }} `
             --packDir publish --mainExe BertCut.exe --packTitle BertCut `
-            --packAuthors "Rob Walsh" @icon
+            --packAuthors "Rob Walsh" --icon src/crates/bertcut/app.ico
           if ($LASTEXITCODE -ne 0) { exit 1 }
           vpk upload github --repoUrl https://github.com/${{ github.repository }} `
             --token ${{ secrets.GITHUB_TOKEN }} --publish `

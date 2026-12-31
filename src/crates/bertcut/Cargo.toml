@@ -1,0 +1,52 @@
+[package]
+name = "bertcut"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+build = "build.rs"
+
+[lints]
+workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[[bin]]
+name = "BertCut"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+bc-app.workspace = true
+bc-core.workspace = true
+bc-media.workspace = true
+bc-ui.workspace = true
+# The same release bertbrowser ships with. Cargo.lock holds its ureq at 3.5.0: 3.6 moved the
+# default TLS backend to aws-lc, which needs NASM and a C toolchain the CI runners are not
+# given.
+velopack = "1.2.161"
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all/main.rs"

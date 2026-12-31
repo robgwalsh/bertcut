@@ -1,0 +1,4 @@
+# Static CRT, so the installer carries no VC redistributable. The FFmpeg DLLs bring their own
+# runtime and are loaded by path, so nothing here has to match them.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

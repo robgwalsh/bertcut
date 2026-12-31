@@ -1,0 +1,3 @@
+// The application icon is drawn by tools/make-icon.ps1; change the mark there, not the file.
+1 ICON "app.ico"
+1 24 "app.manifest"

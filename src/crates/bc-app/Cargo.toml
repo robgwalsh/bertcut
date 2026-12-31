@@ -1,0 +1,25 @@
+[package]
+name = "bc-app"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "BertCut's editor as a plain state machine: no window, no toolkit."
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+bc-core.workspace = true
+bc-media.workspace = true
+
+[dev-dependencies]
+bc-test-support.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "all"
+path = "tests/all/main.rs"
+
+[lints]
+workspace = true

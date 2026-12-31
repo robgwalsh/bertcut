@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["src/crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+# No file carries the release version: the tag is the release, and the exe bakes BERTCUT_VERSION in
+# at build time. This number is only what cargo needs every package to have.
+version = "0.0.0"
+
+[workspace.dependencies]
+bc-core = { path = "src/crates/bc-core" }
+bc-ffmpeg-sys = { path = "src/crates/bc-ffmpeg-sys" }
+bc-media = { path = "src/crates/bc-media" }
+bc-app = { path = "src/crates/bc-app" }
+bc-test-support = { path = "src/crates/bc-test-support" }
+bc-ui = { path = "src/crates/bc-ui" }
+miniz_oxide = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+windows = "0.62"
+windows-numerics = "0.3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+# A port of code whose arithmetic is in the C# reference's shapes: constructors with a dozen
+# positional fields and functions taking a frame's worth of ints are the spec, not an accident.
+too_many_arguments = "allow"
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 4
+
+# The audio correlation and the FFT are tight loops the tests run over minutes of signal:
+# unoptimised they are most of a test run. One level is most of the win.
+[profile.dev.package.bc-core]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = "line-tables-only"
